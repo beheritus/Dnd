@@ -1,0 +1,222 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+# server001..serverNNN + agent001..agent004 on VirtualBox
+# Rocky Linux 9 (bento), single bridged NIC, k3s installed
+
+Vagrant.configure("2") do |config|
+  config.vm.box = ENV.fetch("BOX", "bento/rockylinux-9")
+  config.vm.box_check_update = false
+
+  bridge_iface = ENV["BRIDGE_IFACE"]
+
+  server_count = Integer(ENV.fetch("SERVER_COUNT", "1"))
+  agent_count = 4
+
+  if server_count <= 0
+    warn "SERVER_COUNT must be positive; using 1."
+    server_count = 1
+  elsif server_count.even?
+    warn "SERVER_COUNT=#{server_count} is even; reducing to #{server_count - 1} to keep it odd."
+    server_count -= 1
+  end
+
+  server_cpus = Integer(ENV.fetch("SERVER_CPUS", "2"))
+  server_ram  = Integer(ENV.fetch("SERVER_RAM_MB", "2048"))
+  agent_cpus  = Integer(ENV.fetch("AGENT_CPUS",  "2"))
+  agent_ram   = Integer(ENV.fetch("AGENT_RAM_MB", "4096"))
+
+  k3s_version = ENV["K3S_VERSION"]
+
+  pubkey_path = ENV.fetch("KIRIL_PUBKEY_PATH", File.expand_path("~/.ssh/id_ed25519.pub"))
+  kiril_pubkey = File.read(pubkey_path).strip
+
+  shared_dir = "/vagrant/.shared"
+  token_path = "#{shared_dir}/k3s.token"
+  kube_path = "#{shared_dir}/k3s.yaml"
+  server_ip_path = "#{shared_dir}/server-ip"
+
+  first_server_name = format("server%03d", 1)
+
+  def bridged_net(vm, bridge_iface)
+    if bridge_iface && !bridge_iface.strip.empty?
+      vm.network "public_network", bridge: bridge_iface
+    else
+      vm.network "public_network"
+    end
+  end
+
+  common_bootstrap = <<~SH
+    set -euxo pipefail
+    dnf -y install curl ca-certificates iproute iptables socat conntrack-tools
+
+    swapoff -a || true
+    sed -i.bak '/\\sswap\\s/s/^/#/' /etc/fstab || true
+
+    if command -v setenforce >/dev/null 2>&1; then
+      setenforce 0 || true
+      sed -i 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config || true
+    fi
+
+    systemctl disable --now firewalld || true
+    mkdir -p /etc/rancher/k3s
+
+    if ! id -u kiril >/dev/null 2>&1; then
+      useradd -m -s /bin/bash kiril
+    fi
+    install -d -m 700 -o kiril -g kiril /home/kiril/.ssh
+    cat > /home/kiril/.ssh/authorized_keys <<'KEY'
+#{kiril_pubkey}
+KEY
+    chown kiril:kiril /home/kiril/.ssh/authorized_keys
+    chmod 600 /home/kiril/.ssh/authorized_keys
+
+    cat > /etc/sudoers.d/90-kiril <<'SUDO'
+kiril ALL=(ALL) NOPASSWD:ALL
+SUDO
+    chmod 440 /etc/sudoers.d/90-kiril
+
+    install -d -m 700 -o kiril -g kiril /home/kiril/.kube
+
+    detect_k3s_iface_ip() {
+      # Prefer bridged/public interface and skip VirtualBox NAT (10.0.2.x).
+      local line iface ip
+      line="$(ip -o -4 addr show scope global | awk '$4 !~ /^10\\.0\\.2\\./ {print $2, $4; exit}')"
+      if [ -z "$line" ]; then
+        line="$(ip -o -4 addr show scope global | awk '{print $2, $4; exit}')"
+      fi
+      iface="$(awk '{print $1}' <<<"$line")"
+      ip="$(awk '{split($2,a,\"/\"); print a[1]}' <<<"$line")"
+      [ -n "$iface" ] && [ -n "$ip" ] || return 1
+      printf '%s %s\n' "$iface" "$ip"
+    }
+  SH
+
+  # -------------------
+  # server001..serverNNN
+  # -------------------
+  (1..server_count).each do |i|
+    name = format("server%03d", i)
+
+    config.vm.define name do |s|
+      s.vm.hostname = name
+      bridged_net(s.vm, bridge_iface)
+
+      s.vm.provider "virtualbox" do |vb|
+        vb.name = name
+        vb.cpus = server_cpus
+        vb.memory = server_ram
+      end
+
+      if i == 1
+        s.vm.provision "shell", inline: <<~SH
+          #{common_bootstrap}
+
+          mkdir -p #{shared_dir}
+
+          read -r IFACE NODE_IP < <(detect_k3s_iface_ip) || { echo "ERROR: could not detect node interface/IP"; ip -br a; exit 1; }
+          echo "Using iface: $IFACE ($NODE_IP)"
+
+          /usr/local/bin/k3s-uninstall.sh >/dev/null 2>&1 || true
+
+          export INSTALL_K3S_EXEC="server --cluster-init --tls-san #{first_server_name} --tls-san ${NODE_IP} \
+            --node-ip ${NODE_IP} --advertise-address ${NODE_IP} \
+            --flannel-iface ${IFACE} \
+            --write-kubeconfig-mode 0644"
+          #{k3s_version ? "export INSTALL_K3S_VERSION=#{k3s_version}" : ""}
+
+          curl -sfL https://get.k3s.io | sh -
+
+          while [ ! -f /var/lib/rancher/k3s/server/node-token ]; do sleep 1; done
+          cp -f /var/lib/rancher/k3s/server/node-token #{token_path}
+
+          cp -f /etc/rancher/k3s/k3s.yaml #{kube_path}
+          sed -i "s/127.0.0.1/${NODE_IP}/" #{kube_path}
+          echo "${NODE_IP}" > #{server_ip_path}
+          chmod 0644 #{token_path} #{kube_path} #{server_ip_path}
+
+          cp -f #{kube_path} /home/kiril/.kube/config
+          chown kiril:kiril /home/kiril/.kube/config
+          chmod 600 /home/kiril/.kube/config
+        SH
+      else
+        s.vm.provision "shell", inline: <<~SH
+          #{common_bootstrap}
+
+          mkdir -p #{shared_dir}
+
+          read -r IFACE NODE_IP < <(detect_k3s_iface_ip) || { echo "ERROR: could not detect node interface/IP"; ip -br a; exit 1; }
+          echo "Using iface: $IFACE ($NODE_IP)"
+
+          /usr/local/bin/k3s-uninstall.sh >/dev/null 2>&1 || true
+
+          while [ ! -f #{token_path} ] || [ ! -f #{server_ip_path} ]; do
+            echo "Waiting for cluster data from #{first_server_name}..."
+            sleep 2
+          done
+
+          SERVER_IP="$(cat #{server_ip_path})"
+          export K3S_URL="https://${SERVER_IP}:6443"
+          export K3S_TOKEN="$(cat #{token_path})"
+          export INSTALL_K3S_EXEC="server --server https://${SERVER_IP}:6443 \
+            --node-ip ${NODE_IP} --advertise-address ${NODE_IP} \
+            --flannel-iface ${IFACE} \
+            --write-kubeconfig-mode 0644"
+          #{k3s_version ? "export INSTALL_K3S_VERSION=#{k3s_version}" : ""}
+
+          curl -sfL https://get.k3s.io | sh -
+
+          cp -f #{kube_path} /home/kiril/.kube/config
+          chown kiril:kiril /home/kiril/.kube/config
+          chmod 600 /home/kiril/.kube/config
+        SH
+      end
+    end
+  end
+
+  # -------------------
+  # agent001..agent004
+  # -------------------
+  (1..agent_count).each do |i|
+    name = format("agent%03d", i)
+
+    config.vm.define name do |a|
+      a.vm.hostname = name
+      bridged_net(a.vm, bridge_iface)
+
+      a.vm.provider "virtualbox" do |vb|
+        vb.name = name
+        vb.cpus = agent_cpus
+        vb.memory = agent_ram
+      end
+
+      a.vm.provision "shell", inline: <<~SH
+        #{common_bootstrap}
+
+        mkdir -p #{shared_dir}
+
+        read -r IFACE NODE_IP < <(detect_k3s_iface_ip) || { echo "ERROR: could not detect node interface/IP"; ip -br a; exit 1; }
+        echo "Using iface: $IFACE ($NODE_IP)"
+
+        /usr/local/bin/k3s-agent-uninstall.sh >/dev/null 2>&1 || true
+
+        while [ ! -f #{token_path} ] || [ ! -f #{server_ip_path} ]; do
+          echo "Waiting for cluster data from #{first_server_name}..."
+          sleep 2
+        done
+
+        SERVER_IP="$(cat #{server_ip_path})"
+        export K3S_URL="https://${SERVER_IP}:6443"
+        export K3S_TOKEN="$(cat #{token_path})"
+        export INSTALL_K3S_EXEC="agent --node-ip ${NODE_IP} --flannel-iface ${IFACE}"
+        #{k3s_version ? "export INSTALL_K3S_VERSION=#{k3s_version}" : ""}
+
+        curl -sfL https://get.k3s.io | sh -
+
+        cp -f #{kube_path} /home/kiril/.kube/config
+        chown kiril:kiril /home/kiril/.kube/config
+        chmod 600 /home/kiril/.kube/config
+      SH
+    end
+  end
+end
